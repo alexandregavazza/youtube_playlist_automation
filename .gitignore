@@ -1,0 +1,24 @@
+# ---- Secrets: these must never be committed ----
+client_secret*.json
+token.json
+# This project has no JSON file that belongs in git, so block them all (catches credentials.json etc.)
+*.json
+.env
+.env.*
+*.pem
+*.key
+
+# ---- Personal data the script creates on your machine ----
+digest.db
+digest.db-*
+digest.log
+digest.log.*
+# Your own list of channels to skip (copy excluded_channels.example.txt to this name)
+excluded_channels.txt
+
+# ---- Python / tooling ----
+venv/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/

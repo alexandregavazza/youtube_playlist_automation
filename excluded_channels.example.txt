@@ -1,0 +1,10 @@
+# Copy this file to excluded_channels.txt (that name is ignored by git, so your list stays private).
+# Channels the digest never scans. One per line; lines starting with # are comments.
+# Names are matched against your subscription titles, ignoring upper/lower case, accents,
+# spaces and punctuation, but the whole name must match ("Top Gear" will not drop "Top Gear Brasil").
+# You can also paste a channel ID instead of a name (starts with UC, 24 characters).
+# If a name here matches none of your subscriptions, the run summary says so and suggests similar ones.
+# Save the file as UTF-8.
+
+Example Channel One
+Example Channel Two
