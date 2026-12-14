@@ -14,7 +14,7 @@ TEMP-2026-12-12-over30min-EN
 | Part of the name | Meaning |
 |---|---|
 | `under30min` | longer than 3:00 and shorter than 30:00 (see "Shorts" below) |
-| `over30min` | 30:00 up to and including 1:30:00 (longer videos are skipped) |
+| `over30min` | 30:00 up to and including 50:00 (longer videos are skipped) |
 | `PT` | Portuguese (any variant, `pt-BR`, `pt-PT`, ...) |
 | `EN` | every other language: English, Spanish, ... and videos whose language could not be determined |
 
@@ -46,9 +46,9 @@ how many Shorts-length videos were skipped. Shorts that earlier runs already add
 
 ## Very long videos
 
-Videos longer than 1:30:00 are skipped for good, in every language. A video of exactly 1:30:00 is kept.
-Set `DIGEST_MAX_VIDEO_SECONDS` to change the limit (in seconds), or to `0` to turn the filter off. The run summary
-shows how many were skipped (`N longer than 90 min`).
+Videos longer than 50:00 are skipped for good, in every language. A video of exactly 50:00 is kept.
+Set `DIGEST_MAX_VIDEO_SECONDS` to change the limit (in seconds, for example 5400 for 1:30:00), or to `0` to turn
+the filter off. The run summary shows how many were skipped (`N longer than 50 min`).
 
 ## Excluding channels
 
@@ -162,6 +162,22 @@ sudo timedatectl set-timezone America/Toronto
 Some cron versions also accept `CRON_TZ=America/Toronto` as a line above the entry; check
 `man 5 crontab` on your box before relying on it.
 
+## When a run fails
+
+Everything the script does is written to `digest.log`; the traceback of a failed run is at the bottom. A failed run
+changes nothing on YouTube and does not advance the saved last-run time, so you can simply run it again
+(`Start-ScheduledTask -TaskName "YouTube Digest"`) and nothing is lost or queued twice.
+
+- **`ConnectionResetError` / `WinError 10054`, timeouts, DNS errors** are dropped connections (Wi-Fi still
+  settling after start-up, a VPN, a flaky network). Read requests are retried automatically, up to 5 times with growing
+  pauses (`DIGEST_NETWORK_RETRIES`). A channel that still fails is skipped and rescanned on the next run, and the
+  summary says `some channels could not be scanned`. If 5 channels in a row fail, the connection is considered down
+  and the run stops with a clear message. Writes (creating a playlist, adding a video) are never retried
+  automatically: if the reply were lost after YouTube had accepted it, a retry could create a duplicate.
+- **`invalid_grant` / token errors:** the login expired or was revoked. Delete `token.json` and run
+  `venv\Scripts\python youtube_digest.py --auth` again.
+- **`quotaExceeded`:** the day's 10,000 units are used; it recovers by itself after 3am Toronto time.
+
 ## Quota (read this once)
 
 The default project quota is 10,000 units per day. Adding a video to a playlist costs 50 units, and
@@ -179,9 +195,10 @@ between two resets share the same 10,000 units.
 | Variable | Default | Meaning |
 |---|---|---|
 | `DIGEST_MAX_ADDS` | 180 | most videos added per run |
+| `DIGEST_NETWORK_RETRIES` | 5 | how often a read request is retried after a dropped connection, timeout or 5xx answer |
 | `DIGEST_FIRST_RUN_HOURS` | 30 | how far back the very first run (or the first run after clearing `digest.db`'s state) looks |
 | `DIGEST_SHORTS_MAX_SECONDS` | 180 | videos this long or shorter are skipped as Shorts (0 = keep everything) |
-| `DIGEST_MAX_VIDEO_SECONDS` | 5400 | videos longer than this are skipped (0 = no limit) |
+| `DIGEST_MAX_VIDEO_SECONDS` | 3000 | videos longer than this are skipped (0 = no limit) |
 | `DIGEST_TZ` | America/Toronto | decides the date in playlist names |
 | `DIGEST_DATE_OFFSET_HOURS` | 0 | hours added before taking the date; 12 = a run after noon is dated tomorrow (for nightly cron runs) |
 | `DIGEST_HOME` | script folder | where token, client secret and database live |
@@ -232,12 +249,12 @@ and create a new one, and revoke the Telegram bot token with BotFather if it was
 repository and its history, and run `--auth` again with the new client.
 
 The script also writes `token.json` readable by you only (mode 600 on Linux and macOS). On Windows the folder's own
-permissions apply, so keep the project in a normal folder inside your user profile and not in a shared or synced one.
+permissions apply, so keep the project in a normal folder inside your user profile and not in a shared or synced one. Careful: on many Windows PCs the Desktop and Documents folders are synced by OneDrive, which would upload `token.json` to the cloud and can also interfere with the `digest.db` database while it is being written. A folder such as `C:\Users\<you>\youtube_digest` is not synced.
 
 ## Tests
 
 `python -m unittest test_digest` runs offline tests against a fake YouTube client (length edges, playlist
 names and dates, PT/EN grouping, language order, exclusions, idempotency, repeated runs on the same day,
-quota, cleanup, empty playlists, log file, private token file, dry-run, database upgrade). They do not call the real API, so keep
+quota, cleanup, empty playlists, log file, private token file, dropped connections and retries, dry-run, database upgrade). They do not call the real API, so keep
 trying `--dry-run` with your own account before trusting the schedule. `schedule_windows.ps1` could not be
 run where these were written (no Windows there): check its final output on your laptop.

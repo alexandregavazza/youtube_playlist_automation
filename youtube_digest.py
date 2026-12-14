@@ -7,13 +7,13 @@ Every run it:
   2. finds uploads published since the last successful run (channels listed in
      excluded_channels.txt are not scanned at all),
   3. skips Shorts-length videos (3:00 or less, the longest a YouTube Short can be) and
-     videos longer than 1:30:00, then works out each remaining video's language
+     videos longer than 50:00, then works out each remaining video's language
      (see resolve_language),
   4. puts every video into a private playlist named
          TEMP-YYYY-MM-DD-<length>-<language>      e.g. TEMP-2026-12-12-under30min-PT
      where <length> is
          under30min : shorter than 30:00
-         over30min  : 30:00 up to and including 1:30:00
+         over30min  : 30:00 up to and including 50:00
      and <language> is PT for Portuguese videos and EN for every other language
      (English, Spanish, ... and videos whose language cannot be determined).
      That makes at most four playlists a day. YYYY-MM-DD is today's date (see DIGEST_DATE_OFFSET_HOURS),
@@ -53,6 +53,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import httplib2
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
@@ -87,11 +88,18 @@ MAX_PAGES_PER_CHANNEL = 3
 DESCRIPTION_CHARS = 300       # how much of the description feeds language detection
 # A YouTube Short is at most 3:00 long, so nothing longer is ever a Short. 0 turns this filter off.
 SHORTS_MAX_SECONDS = int(os.environ.get("DIGEST_SHORTS_MAX_SECONDS", 180))
-# Videos longer than this (1h30) are skipped for good, in every language. 0 turns this filter off.
-MAX_VIDEO_SECONDS = int(os.environ.get("DIGEST_MAX_VIDEO_SECONDS", 90 * 60))
+# Videos longer than this (50 minutes) are skipped for good, in every language. 0 turns this filter off.
+MAX_VIDEO_SECONDS = int(os.environ.get("DIGEST_MAX_VIDEO_SECONDS", 50 * 60))
 # Playlists are dated with today's local date. If you run the script at night to prepare TOMORROW's
 # listening (e.g. cron at 11pm), set DIGEST_DATE_OFFSET_HOURS=12 so a run after noon is dated tomorrow.
 LISTEN_DATE_OFFSET_HOURS = int(os.environ.get("DIGEST_DATE_OFFSET_HOURS", 0))
+# Read requests that fail on a dropped connection, a timeout or a 5xx/429 answer are retried this many times
+# with growing pauses (about 15 seconds in total on average, one minute at the very most).
+NETWORK_RETRIES = int(os.environ.get("DIGEST_NETWORK_RETRIES", 5))
+# If this many channels in a row still fail after their retries, the connection itself is down: stop the run.
+MAX_CONSECUTIVE_NETWORK_FAILURES = 5
+# Connection reset, timeout, DNS or TLS failure (OSError), and httplib2's own network errors.
+NETWORK_ERRORS = (OSError, httplib2.HttpLib2Error)
 LOG_FILE = BASE_DIR / "digest.log"
 DETECT_MIN_PROB = 0.80        # below this the detected language is not trusted
 
@@ -240,6 +248,14 @@ def apply_exclusions(channels, exclusions):
     for cid in wanted_ids - hits:
         unmatched[cid] = []
     return kept, excluded, unmatched
+
+
+def read(request):
+    """Run a READ request (list calls), retrying dropped connections, timeouts and 5xx/429 answers.
+
+    Never use this for writes: a lost reply to an insert that actually went through would be sent a second time
+    and create a duplicate playlist or entry."""
+    return request.execute(num_retries=NETWORK_RETRIES)
 
 
 def error_reason(exc):
@@ -498,9 +514,9 @@ def load_channels(yt, store, budget):
     try:
         ids, titles, token = [], {}, None
         while True:
-            resp = yt.subscriptions().list(
+            resp = read(yt.subscriptions().list(
                 part="snippet", mine=True, maxResults=50, pageToken=token
-            ).execute()
+            ))
             budget.spend(COST_READ)
             for it in resp.get("items", []):
                 cid = it["snippet"]["resourceId"]["channelId"]
@@ -511,9 +527,9 @@ def load_channels(yt, store, budget):
                 break
         rows = []
         for i in range(0, len(ids), 50):
-            resp = yt.channels().list(
+            resp = read(yt.channels().list(
                 part="contentDetails,snippet", id=",".join(ids[i:i + 50]), maxResults=50
-            ).execute()
+            ))
             budget.spend(COST_READ)
             for it in resp.get("items", []):
                 uploads = it.get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads")
@@ -525,9 +541,10 @@ def load_channels(yt, store, budget):
             raise RuntimeError("YouTube returned no subscriptions")
         store.replace_channels(rows)
         return store.channels()
-    except HttpError as exc:
+    except (HttpError,) + NETWORK_ERRORS as exc:
         if cached:
-            log.warning("Could not refresh subscriptions (%s); using the cached list", error_reason(exc))
+            why = error_reason(exc) if isinstance(exc, HttpError) else f"{type(exc).__name__}: {exc}"
+            log.warning("Could not refresh subscriptions (%s); using the cached list", why)
             return cached
         raise
 
@@ -536,6 +553,7 @@ def discover_new_videos(yt, channels, cutoff, store, budget, stats=None):
     """Uploads published at/after `cutoff` that we have not handled. -> ({id: published}, complete)"""
     stats = stats if stats is not None else Counter()
     found, complete = {}, True
+    net_failures_in_a_row = 0
     for _cid, title, uploads in channels:
         token = None
         before = len(found)
@@ -543,10 +561,24 @@ def discover_new_videos(yt, channels, cutoff, store, budget, stats=None):
             if not budget.can_spend(COST_READ):
                 return found, False
             try:
-                resp = yt.playlistItems().list(
+                resp = read(yt.playlistItems().list(
                     part="contentDetails", playlistId=uploads, maxResults=50, pageToken=token
-                ).execute()
+                ))
+            except NETWORK_ERRORS as exc:
+                # Still failing after the retries. Skip this channel (it is rescanned next run because the
+                # window does not advance), but give up if the connection itself seems to be down.
+                net_failures_in_a_row += 1
+                complete = False
+                log.warning("Channel %s: network error after %d retries (%s: %s); will rescan next run",
+                            title, NETWORK_RETRIES, type(exc).__name__, exc)
+                if net_failures_in_a_row >= MAX_CONSECUTIVE_NETWORK_FAILURES:
+                    raise ConnectionError(
+                        f"{net_failures_in_a_row} channels in a row failed with network errors; "
+                        f"the connection looks down. Nothing was changed; run it again when you are online."
+                    ) from exc
+                break
             except HttpError as exc:
+                net_failures_in_a_row = 0
                 budget.spend(COST_READ)
                 reason = error_reason(exc)
                 if exc.resp.status == 404 or reason == "playlistNotFound":
@@ -558,6 +590,7 @@ def discover_new_videos(yt, channels, cutoff, store, budget, stats=None):
                 log.warning("Channel %s failed (%s); will rescan next run", title, reason)
                 complete = False
                 break
+            net_failures_in_a_row = 0
             budget.spend(COST_READ)
             reached_old = False
             for it in resp.get("items", []):
@@ -588,7 +621,7 @@ def fetch_details(yt, ids, budget):
         chunk = ids[i:i + 50]
         if not budget.can_spend(COST_READ):
             break
-        resp = yt.videos().list(part="contentDetails,snippet", id=",".join(chunk)).execute()
+        resp = read(yt.videos().list(part="contentDetails,snippet", id=",".join(chunk)))
         budget.spend(COST_READ)
         attempted.update(chunk)
         for it in resp.get("items", []):

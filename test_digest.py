@@ -22,10 +22,13 @@ except ImportError:
 
 
 class Req:
+    retries_seen = []          # the num_retries each execute() call was given
+
     def __init__(self, value=None, error=None):
         self.value, self.error = value, error
 
-    def execute(self):
+    def execute(self, num_retries=0):
+        Req.retries_seen.append(num_retries)
         if self.error:
             raise self.error
         return self.value
@@ -52,6 +55,8 @@ class FakeYT:
         self.created, self.inserted, self.deleted = [], [], []
         self.calls = []
         self.insert_errors = {}  # video_id -> error reason
+        self.net_fail = set()    # channel ids whose uploads listing dies with a connection reset
+        self.subs_net_fail = False
 
     def subscriptions(self):
         yt = self
@@ -59,6 +64,8 @@ class FakeYT:
         class R:
             def list(_, **kw):
                 yt.calls.append("subscriptions.list")
+                if yt.subs_net_fail:
+                    return Req(error=ConnectionResetError(10054, "An existing connection was forcibly closed"))
                 return Req({"items": [
                     {"snippet": {"title": t, "resourceId": {"channelId": c}}} for c, t in yt.subs
                 ]})
@@ -86,6 +93,8 @@ class FakeYT:
             def list(_, **kw):
                 yt.calls.append("playlistItems.list")
                 cid = kw["playlistId"][2:]
+                if cid in yt.net_fail:
+                    return Req(error=ConnectionResetError(10054, "An existing connection was forcibly closed"))
                 return Req({"items": [
                     {"contentDetails": {"videoId": v, "videoPublishedAt": p}}
                     for v, p in yt.uploads.get(cid, [])
@@ -165,7 +174,7 @@ def build_world():
         "a_clip": vd("PT2M", "tiny clip", audio="en"),                # Shorts-length (3:00 or less): skipped
         "a_old": vd("PT20M", "too old", audio="en"),
         "b_med": vd("PT15M", "medium one", audio="pt-BR"),
-        "b_long": vd("PT1H5M", "long one", text="en"),                # language from the video-text tag
+        "b_long": vd("PT48M", "long one", text="en"),                 # language from the video-text tag
         "b_live": vd("P0D", "live now", live="live"),
         "c_up": vd("P0D", "premiere", live="upcoming"),
         "c_chan": vd("PT12M", "x", ),                                 # language from the channel tag (es)
@@ -351,17 +360,20 @@ class DigestTests(unittest.TestCase):
             yd.run(yt, self.store, args())
         self.assertIn("a_clip", {v for _p, v in yt.inserted})
 
-    def test_videos_over_an_hour_and_a_half_are_skipped_for_good(self):
+    def test_videos_over_fifty_minutes_are_skipped_for_good(self):
+        self.assertEqual(yd.MAX_VIDEO_SECONDS, 50 * 60)
         yt = build_world()
-        yt.video_data["b_long"] = vd("PT1H30M1S", "just too long", text="en")          # 5401s: skipped
-        yt.video_data["b_ptlong"] = vd("PT1H30M", "exactly one and a half", audio="pt")  # 5400s: kept
+        yt.video_data["b_long"] = vd("PT50M1S", "just too long", text="en")            # 3001s: skipped
+        yt.video_data["b_ptlong"] = vd("PT50M", "exactly fifty minutes", audio="pt")   # 3000s: kept
+        yt.video_data["b_med"] = vd("PT1H5M", "an hour and five", audio="pt")          # 3900s: skipped
         summary = yd.run(yt, self.store, args())
         placed = {v for _p, v in yt.inserted}
         self.assertNotIn("b_long", placed)
+        self.assertNotIn("b_med", placed)
         self.assertIn("b_ptlong", placed)
         self.assertTrue(self.store.is_seen("b_long"))
         self.assertNotIn("b_long", self.store.pending())
-        self.assertIn("1 longer than 90 min", summary)
+        self.assertIn("2 longer than 50 min", summary)
 
     def test_length_limit_applies_to_every_language(self):
         yt = build_world()
@@ -425,6 +437,65 @@ class DigestTests(unittest.TestCase):
         self.store.set_meta("last_run", last.isoformat())
         self.assertEqual(yd.compute_cutoff(self.store, now), last - timedelta(minutes=yd.OVERLAP_MINUTES))
         self.assertEqual(yd.compute_cutoff(self.store, now, 48), now - timedelta(hours=48))   # manual override wins
+
+    # ---- dropped connections (the "WinError 10054" crash)
+    def test_reads_are_retried_and_writes_are_not(self):
+        Req.retries_seen = []
+        yt = build_world()
+        yd.run(yt, self.store, args())
+        self.assertTrue(yt.created and yt.inserted)
+        self.assertIn(yd.NETWORK_RETRIES, Req.retries_seen)
+        self.assertGreater(yd.NETWORK_RETRIES, 0)
+        # every call that created or inserted something was sent with num_retries=0 (a lost reply must not
+        # be re-sent: it could create a duplicate playlist or entry)
+        n_reads = len([c for c in yt.calls if c.endswith(".list")])
+        self.assertEqual(Req.retries_seen.count(yd.NETWORK_RETRIES), n_reads)
+        self.assertEqual(Req.retries_seen.count(0), len(yt.created) + len(yt.inserted))
+
+    def test_one_channel_with_a_dropped_connection_does_not_crash_the_run(self):
+        yt = build_world()
+        yt.net_fail = {"B"}                                   # B's listing dies even after the retries
+        summary = yd.run(yt, self.store, args())
+        placed = {v for _p, v in yt.inserted}
+        self.assertIn("a_short", placed)                      # channel A was still handled
+        self.assertFalse(placed & {"b_med", "b_long", "b_ptlong"})
+        self.assertIn("could not be scanned", summary)
+        self.assertIsNone(self.store.get_meta("last_run"))    # window not advanced: B is rescanned next run
+        # next run, the connection is fine again: B's videos arrive, nothing is queued twice
+        yt.net_fail = set()
+        yd.run(yt, self.store, args())
+        placed_after = [v for _p, v in yt.inserted]
+        self.assertTrue({"b_med", "b_long", "b_ptlong"} <= set(placed_after))
+        self.assertEqual(len(placed_after), len(set(placed_after)))
+        self.assertIsNotNone(self.store.get_meta("last_run"))
+
+    def test_connection_down_stops_the_run_cleanly_and_changes_nothing(self):
+        yt = build_world()
+        yt.net_fail = {"A", "B", "C"}
+        with mock.patch.object(yd, "MAX_CONSECUTIVE_NETWORK_FAILURES", 3):
+            with self.assertRaises(ConnectionError) as ctx:
+                yd.run(yt, self.store, args())
+        self.assertIn("connection looks down", str(ctx.exception))
+        self.assertEqual((yt.created, yt.inserted, yt.deleted), ([], [], []))
+        self.assertIsNone(self.store.get_meta("last_run"))
+        self.assertFalse(self.store.is_seen("a_short"))
+
+    def test_a_successful_channel_resets_the_failure_streak(self):
+        yt = build_world()
+        yt.net_fail = {"A", "C"}                              # B (between them) works
+        with mock.patch.object(yd, "MAX_CONSECUTIVE_NETWORK_FAILURES", 2):
+            summary = yd.run(yt, self.store, args())          # must not raise: never 2 failures in a row
+        self.assertIn("b_med", {v for _p, v in yt.inserted})
+        self.assertIn("could not be scanned", summary)
+
+    def test_subscription_refresh_failure_falls_back_to_the_cached_list(self):
+        yt = build_world()
+        yd.run(yt, self.store, args())
+        self.store.db.execute("UPDATE channels SET refreshed_at=?", ("2000-01-01T00:00:00+00:00",))  # cache is stale
+        self.store.db.commit()
+        yt.subs_net_fail = True
+        summary = yd.run(yt, self.store, args())              # uses the cached channels instead of crashing
+        self.assertIn("window", summary)
 
     def test_delete_old_flag_deletes_only_tracked_old_playlists(self):
         self.store.save_playlist("2000-01-01", "short", "en", "OLD1")
@@ -634,10 +705,13 @@ class DigestTests(unittest.TestCase):
         self.assertEqual(yd.load_exclusions(p), ["Fox News", "Netão Bom Beef"])
         self.assertEqual(yd.load_exclusions(Path(self.tmp.name) / "missing.txt"), [])
 
-    def test_shipped_exclusion_file_has_all_23_channels(self):
-        names = yd.load_exclusions(Path(__file__).resolve().parent / "excluded_channels.txt")
-        self.assertEqual(len(names), 23)
-        self.assertIn("Powerful JRE", names)
+    def test_shipped_example_exclusion_file_is_valid_and_holds_only_placeholders(self):
+        # excluded_channels.txt is your private list and is not in git; the example file is what ships
+        names = yd.load_exclusions(Path(__file__).resolve().parent / "excluded_channels.example.txt")
+        self.assertEqual(names, ["Example Channel One", "Example Channel Two"])
+        kept, excluded, unmatched = yd.apply_exclusions([("UC" + "a" * 22, "Some Real Channel", "UU1")], names)
+        self.assertEqual(len(kept), 1)                        # placeholders exclude nothing real
+        self.assertEqual(excluded, set())
 
     def test_excluded_channel_is_not_scanned_and_its_leftovers_are_dropped(self):
         yt = build_world()
