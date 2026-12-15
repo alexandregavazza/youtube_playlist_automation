@@ -57,6 +57,10 @@ class FakeYT:
         self.insert_errors = {}  # video_id -> error reason
         self.net_fail = set()    # channel ids whose uploads listing dies with a connection reset
         self.subs_net_fail = False
+        self.item_drops = {}     # video_id -> ["before" | "after", ...]: per attempt, the connection drops before the
+                                 #   insert reaches YouTube, or after YouTube stored it (the reply is lost)
+        self.playlist_drops = []  # same idea for playlists.insert
+        self.verify_fails = False  # the "is it already there?" lookups fail too
 
     def subscriptions(self):
         yt = self
@@ -92,6 +96,12 @@ class FakeYT:
         class R:
             def list(_, **kw):
                 yt.calls.append("playlistItems.list")
+                if kw.get("videoId"):            # the "is this video already in the playlist?" check
+                    if yt.verify_fails:
+                        return Req(error=ConnectionResetError(10054, "reset"))
+                    hit = [{"id": "item-" + v} for p, v in yt.inserted
+                           if p == kw["playlistId"] and v == kw["videoId"]]
+                    return Req({"items": hit})
                 cid = kw["playlistId"][2:]
                 if cid in yt.net_fail:
                     return Req(error=ConnectionResetError(10054, "An existing connection was forcibly closed"))
@@ -103,6 +113,12 @@ class FakeYT:
             def insert(_, part, body):
                 yt.calls.append("playlistItems.insert")
                 vid = body["snippet"]["resourceId"]["videoId"]
+                modes = yt.item_drops.get(vid)
+                if modes:
+                    mode = modes.pop(0)
+                    if mode == "after":
+                        yt.inserted.append((body["snippet"]["playlistId"], vid))
+                    return Req(error=ConnectionResetError(10054, "forcibly closed"))
                 if vid in yt.insert_errors:
                     return Req(error=http_error(403, yt.insert_errors[vid]))
                 yt.inserted.append((body["snippet"]["playlistId"], vid))
@@ -115,9 +131,20 @@ class FakeYT:
         class R:
             def insert(_, part, body):
                 yt.calls.append("playlists.insert")
+                mode = yt.playlist_drops.pop(0) if yt.playlist_drops else None
+                if mode == "before":
+                    return Req(error=ConnectionResetError(10054, "forcibly closed"))
                 pid = f"PL{len(yt.created) + 1}"
                 yt.created.append((pid, body["snippet"]["title"]))
+                if mode == "after":
+                    return Req(error=ConnectionResetError(10054, "forcibly closed"))
                 return Req({"id": pid})
+
+            def list(_, **kw):
+                yt.calls.append("playlists.list")
+                if yt.verify_fails:
+                    return Req(error=ConnectionResetError(10054, "reset"))
+                return Req({"items": [{"id": pid, "snippet": {"title": t}} for pid, t in yt.created]})
 
             def delete(_, id):
                 yt.calls.append("playlists.delete")
@@ -496,6 +523,120 @@ class DigestTests(unittest.TestCase):
         yt.subs_net_fail = True
         summary = yd.run(yt, self.store, args())              # uses the cached channels instead of crashing
         self.assertIn("window", summary)
+
+    # ---- dropped connections while WRITING (the second crash: apply_plan)
+    def setUp_fast_retries(self):
+        p = mock.patch.object(yd, "WRITE_RETRY_PAUSE", 0)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_add_lost_before_reaching_youtube_is_sent_again_exactly_once(self):
+        self.setUp_fast_retries()
+        yt = build_world()
+        yt.item_drops["a_short"] = ["before"]
+        yd.run(yt, self.store, args())
+        self.assertEqual([v for _p, v in yt.inserted].count("a_short"), 1)
+        self.assertTrue(self.store.is_seen("a_short"))
+
+    def test_add_whose_reply_was_lost_is_not_added_a_second_time(self):
+        self.setUp_fast_retries()
+        yt = build_world()
+        yt.item_drops["a_short"] = ["after"]          # YouTube stored it, the reply never arrived
+        summary = yd.run(yt, self.store, args())
+        self.assertEqual([v for _p, v in yt.inserted].count("a_short"), 1)   # NOT twice
+        self.assertTrue(self.store.is_seen("a_short"))
+        self.assertNotIn("kept dropping", summary)
+
+    def test_if_the_check_itself_fails_the_video_is_not_resent_and_waits_for_next_run(self):
+        self.setUp_fast_retries()
+        yt = build_world()
+        yt.item_drops["a_short"] = ["after"]
+        yt.verify_fails = True
+        summary = yd.run(yt, self.store, args())
+        self.assertEqual([v for _p, v in yt.inserted].count("a_short"), 1)   # never a second copy
+        self.assertIn("a_short", self.store.pending())
+        self.assertIn("kept dropping", summary)
+
+    def test_connection_down_during_adds_stops_gracefully_and_carries_everything_over(self):
+        self.setUp_fast_retries()
+        yt = build_world()
+        every = [v for _c, items in yt.uploads.items() for v, _p in items]
+        for vid in every:
+            yt.item_drops[vid] = ["before"] * 10          # every add fails, every time
+        with mock.patch.object(yd, "MAX_CONSECUTIVE_NETWORK_FAILURES", 2):
+            summary = yd.run(yt, self.store, args())      # no crash
+        self.assertEqual(yt.inserted, [])
+        self.assertTrue(self.store.pending())             # all of them wait for the next run
+        self.assertIn("it looks down", summary)
+        self.assertIsNotNone(self.store.get_meta("last_run"))   # pending is kept, so the window may advance
+        for vid in every:                                 # connection is back: everything lands once
+            yt.item_drops.pop(vid)
+        yd.run(yt, self.store, args())
+        placed = [v for _p, v in yt.inserted]
+        self.assertEqual(len(placed), len(set(placed)))
+        self.assertIn("a_short", placed)
+
+    def test_playlist_creation_dropped_before_reaching_youtube_is_retried(self):
+        self.setUp_fast_retries()
+        yt = build_world()
+        yt.playlist_drops = ["before"]
+        yd.run(yt, self.store, args())
+        titles = [t for _p, t in yt.created]
+        self.assertEqual(len(titles), len(set(titles)))
+        self.assertTrue(yt.inserted)
+
+    def test_playlist_whose_creation_reply_was_lost_is_found_not_created_twice(self):
+        self.setUp_fast_retries()
+        yt = build_world()
+        yt.playlist_drops = ["after"]
+        yd.run(yt, self.store, args())
+        titles = [t for _p, t in yt.created]
+        self.assertEqual(len(titles), len(set(titles)), titles)      # no duplicate playlist titles
+        self.assertTrue(yt.inserted)
+
+    def test_playlist_check_failing_means_no_second_playlist_and_videos_wait(self):
+        self.setUp_fast_retries()
+        yt = build_world()
+        yt.playlist_drops = ["after"]
+        yt.verify_fails = True
+        summary = yd.run(yt, self.store, args())
+        titles = [t for _p, t in yt.created]
+        self.assertEqual(len(titles), len(set(titles)), titles)
+        self.assertIn("could not create", summary)
+
+    def test_deletes_are_retried(self):
+        Req.retries_seen = []
+        self.store.save_playlist("2000-01-01", "short", "en", "OLD1")
+        yt = build_world()
+        yd.run(yt, self.store, args(delete_old=True))
+        self.assertEqual(yt.deleted, ["OLD1"])
+        n_lists = len([c for c in yt.calls if c.endswith(".list")])
+        self.assertEqual(Req.retries_seen.count(yd.NETWORK_RETRIES), n_lists + 1)   # the reads and the delete
+
+    # ---- connection recycling
+    def test_connections_older_than_the_limit_are_closed_before_the_next_request(self):
+        closed = []
+
+        class FakeConn:
+            def __init__(self, name): self.name = name
+            def close(self): closed.append(self.name)
+
+        http = yd.ShortLivedConnectionsHttp(max_age=10)
+        http.connections = {"https:www.googleapis.com": FakeConn("old")}
+        clock = [100.0]
+        with mock.patch.object(yd.time, "monotonic", lambda: clock[0]), \
+             mock.patch.object(yd.httplib2.Http, "request", return_value=("resp", b"")):
+            http.request("https://x/1")                 # starts the clock; connection is young
+            clock[0] = 105.0
+            http.request("https://x/2")
+            self.assertEqual(closed, [])                # 5 s old: kept
+            clock[0] = 111.0
+            http.request("https://x/3")                 # 11 s old: dropped and re-opened
+            self.assertEqual(closed, ["old"])
+            self.assertEqual(http.connections, {})
+            clock[0] = 115.0
+            http.request("https://x/4")                 # the age clock restarted at 111
+            self.assertEqual(closed, ["old"])
 
     def test_delete_old_flag_deletes_only_tracked_old_playlists(self):
         self.store.save_playlist("2000-01-01", "short", "en", "OLD1")

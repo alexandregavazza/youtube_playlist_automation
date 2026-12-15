@@ -43,6 +43,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 import unicodedata
 import urllib.parse
 import urllib.request
@@ -53,6 +54,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import google_auth_httplib2
 import httplib2
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
@@ -96,8 +98,18 @@ LISTEN_DATE_OFFSET_HOURS = int(os.environ.get("DIGEST_DATE_OFFSET_HOURS", 0))
 # Read requests that fail on a dropped connection, a timeout or a 5xx/429 answer are retried this many times
 # with growing pauses (about 15 seconds in total on average, one minute at the very most).
 NETWORK_RETRIES = int(os.environ.get("DIGEST_NETWORK_RETRIES", 5))
-# If this many channels in a row still fail after their retries, the connection itself is down: stop the run.
+# If this many channels (or videos being added) in a row still fail after their retries, the connection itself
+# is down: stop the run instead of failing hundreds more times.
 MAX_CONSECUTIVE_NETWORK_FAILURES = 5
+# Writes (create a playlist, add a video) are tried this many times in total after a dropped connection, but only
+# after checking that the first try did not already go through (see insert_item / create_playlist).
+WRITE_ATTEMPTS = 3
+WRITE_RETRY_PAUSE = 3          # seconds, multiplied by the attempt number
+# httplib2 keeps one HTTPS connection open and reuses it. Some networks (VPN, antivirus, router, hotspot) cut a
+# connection after a few tens of seconds, which shows up as "connection forcibly closed". We therefore close the
+# connection and open a new one when it is older than this many seconds (0 = a new connection for every request).
+CONNECTION_MAX_AGE_SECONDS = float(os.environ.get("DIGEST_CONNECTION_MAX_AGE", 10))
+HTTP_TIMEOUT_SECONDS = 60
 # Connection reset, timeout, DNS or TLS failure (OSError), and httplib2's own network errors.
 NETWORK_ERRORS = (OSError, httplib2.HttpLib2Error)
 LOG_FILE = BASE_DIR / "digest.log"
@@ -460,6 +472,34 @@ class Video:
 
 # --------------------------------------------------------------------------- auth
 
+class ShortLivedConnectionsHttp(httplib2.Http):
+    """httplib2.Http that never reuses a connection older than CONNECTION_MAX_AGE_SECONDS."""
+
+    def __init__(self, *args, max_age=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.max_age = CONNECTION_MAX_AGE_SECONDS if max_age is None else max_age
+        self._opened_at = None
+
+    def request(self, *args, **kwargs):
+        now = time.monotonic()
+        if self._opened_at is not None and now - self._opened_at >= self.max_age:
+            for conn in list(self.connections.values()):
+                try:
+                    conn.close()
+                except Exception:  # a connection that is already dead is exactly what we are getting rid of
+                    pass
+            self.connections.clear()
+            self._opened_at = None
+        if self._opened_at is None:
+            self._opened_at = now
+        return super().request(*args, **kwargs)
+
+
+def build_client(creds):
+    http = google_auth_httplib2.AuthorizedHttp(creds, http=ShortLivedConnectionsHttp(timeout=HTTP_TIMEOUT_SECONDS))
+    return build("youtube", "v3", http=http, cache_discovery=False)
+
+
 def write_private(path, text):
     """Write a file that only the current user can read (mode 600 on Linux/macOS).
 
@@ -685,6 +725,79 @@ def classify(candidates, details, attempted, store, stats=None, channel_langs=No
 
 # --------------------------------------------------------------------------- YouTube writes
 
+def find_playlist_by_title(yt, budget, title):
+    """Id of one of YOUR playlists with exactly this title, or None (1 quota unit per 50 playlists)."""
+    token = None
+    while True:
+        resp = read(yt.playlists().list(part="snippet", mine=True, maxResults=50, pageToken=token))
+        budget.spend(COST_READ)
+        for it in resp.get("items", []):
+            if it.get("snippet", {}).get("title") == title:
+                return it["id"]
+        token = resp.get("nextPageToken")
+        if not token:
+            return None
+
+
+def video_in_playlist(yt, budget, playlist_id, video_id):
+    resp = read(yt.playlistItems().list(part="id", playlistId=playlist_id, videoId=video_id, maxResults=1))
+    budget.spend(COST_READ)
+    return bool(resp.get("items"))
+
+
+def create_playlist(yt, budget, title):
+    """playlists.insert that survives a dropped connection without creating the playlist twice.
+
+    If the reply to an insert is lost we cannot know whether YouTube created the playlist, so before sending it
+    again we look for one with that exact title. If even that check fails we stop and raise (a missing playlist is
+    better than two)."""
+    body = {
+        "snippet": {"title": title, "description": "Created by youtube_digest.py"},
+        "status": {"privacyStatus": "private"},
+    }
+    last = None
+    for attempt in range(WRITE_ATTEMPTS):
+        if attempt:
+            time.sleep(WRITE_RETRY_PAUSE * attempt)
+            try:
+                found = find_playlist_by_title(yt, budget, title)
+            except NETWORK_ERRORS:
+                raise last
+            if found:
+                log.info("Playlist '%s' had been created before the connection dropped; using it", title)
+                return found
+        try:
+            return yt.playlists().insert(part="snippet,status", body=body).execute()["id"]
+        except NETWORK_ERRORS as exc:
+            last = exc
+            log.warning("Creating playlist '%s': connection dropped (%s: %s)", title, type(exc).__name__, exc)
+    raise last
+
+
+def insert_item(yt, budget, playlist_id, video_id):
+    """playlistItems.insert that survives a dropped connection without adding the video twice.
+
+    Google does not document that the API rejects a video that is already in the playlist, so after a lost reply we
+    ask the playlist whether the video is there before sending the insert again."""
+    body = {"snippet": {"playlistId": playlist_id, "resourceId": {"kind": "youtube#video", "videoId": video_id}}}
+    last = None
+    for attempt in range(WRITE_ATTEMPTS):
+        if attempt:
+            time.sleep(WRITE_RETRY_PAUSE * attempt)
+            try:
+                if video_in_playlist(yt, budget, playlist_id, video_id):
+                    return
+            except NETWORK_ERRORS:
+                raise last
+        try:
+            yt.playlistItems().insert(part="snippet", body=body).execute()
+            return
+        except NETWORK_ERRORS as exc:
+            last = exc
+            log.warning("Adding %s: connection dropped (%s: %s)", video_id, type(exc).__name__, exc)
+    raise last
+
+
 def ensure_playlist(yt, store, budget, key, lang, title, listen_date, dry):
     existing = store.get_playlist(listen_date, key, lang)
     if existing:
@@ -695,22 +808,20 @@ def ensure_playlist(yt, store, budget, key, lang, title, listen_date, dry):
     if not budget.can_spend(COST_WRITE):
         return None
     try:
-        resp = yt.playlists().insert(
-            part="snippet,status",
-            body={
-                "snippet": {"title": title, "description": "Created by youtube_digest.py"},
-                "status": {"privacyStatus": "private"},
-            },
-        ).execute()
+        playlist_id = create_playlist(yt, budget, title)
     except HttpError as exc:
         budget.spend(COST_WRITE)
         if error_reason(exc) == "quotaExceeded":
             budget.exhausted = True
         log.error("Creating playlist '%s' failed: %s", title, error_reason(exc))
         return None
+    except NETWORK_ERRORS as exc:
+        budget.spend(COST_WRITE)
+        log.error("Creating playlist '%s' failed: network error (%s: %s)", title, type(exc).__name__, exc)
+        return None
     budget.spend(COST_WRITE)
-    store.save_playlist(listen_date, key, lang, resp["id"])
-    return resp["id"]
+    store.save_playlist(listen_date, key, lang, playlist_id)
+    return playlist_id
 
 
 def plan_cost(chosen, store, listen_date, old_count):
@@ -725,7 +836,10 @@ def drop_empty_playlist(yt, store, budget, listen_date, key, lang, pid, title, p
         problems.append(f"{title} stayed empty and could not be deleted (quota); delete it by hand")
         return
     try:
-        yt.playlists().delete(id=pid).execute()
+        yt.playlists().delete(id=pid).execute(num_retries=NETWORK_RETRIES)   # safe to repeat: 404 = already gone
+    except NETWORK_ERRORS as exc:
+        problems.append(f"{title} is empty and could not be deleted (network error: {type(exc).__name__})")
+        return
     except HttpError as exc:
         budget.spend(COST_WRITE)
         if exc.resp.status != 404:
@@ -739,12 +853,18 @@ def drop_empty_playlist(yt, store, budget, listen_date, key, lang, pid, title, p
 
 def apply_plan(yt, store, budget, to_add, listen_date, dry):
     added, per_playlist, problems = Counter(), Counter(), []
+    net_failed, streak, connection_down = 0, 0, False
     groups = {}
     for v in to_add:
         groups.setdefault((v.bucket, v.lang), []).append(v)
     rank = {key: i for i, key in enumerate(BUCKET_ORDER)}
     for key, lang in sorted(groups, key=lambda g: (rank[g[0]], g[1])):
         items = groups[(key, lang)]
+        if connection_down:
+            for v in items:
+                store.add_pending(v.id, v.published.isoformat(), "retry:network")
+            net_failed += len(items)
+            continue
         title = playlist_title(listen_date, key, lang)
         existed = store.get_playlist(listen_date, key, lang) is not None
         pid = ensure_playlist(yt, store, budget, key, lang, title, listen_date, dry)
@@ -765,16 +885,27 @@ def apply_plan(yt, store, budget, to_add, listen_date, dry):
                 problems.append(f"quota budget reached; {len(items) - idx} video(s) for {title} carried over")
                 break
             try:
-                yt.playlistItems().insert(
-                    part="snippet",
-                    body={"snippet": {"playlistId": pid, "resourceId": {"kind": "youtube#video", "videoId": v.id}}},
-                ).execute()
+                insert_item(yt, budget, pid, v.id)
+                streak = 0
                 budget.spend(COST_WRITE)
                 store.mark_seen(v.id, f"added:{key}:{lang}")
                 added[key] += 1
                 per_playlist[title] += 1
                 log.debug("add   %s  %-6s %5.1f min  %s (%s, %s)  %s", v.id, key, v.seconds / 60, v.lang, v.lang_code, v.lang_source, v.title)
+            except NETWORK_ERRORS:
+                # Still failing after the retries and the "did it already go through?" check.
+                budget.spend(COST_WRITE)
+                streak += 1
+                net_failed += 1
+                store.add_pending(v.id, v.published.isoformat(), "retry:network")
+                if streak >= MAX_CONSECUTIVE_NETWORK_FAILURES:
+                    connection_down = True
+                    for rest in items[idx + 1:]:
+                        store.add_pending(rest.id, rest.published.isoformat(), "retry:network")
+                    net_failed += len(items) - idx - 1
+                    break
             except HttpError as exc:
+                streak = 0
                 budget.spend(COST_WRITE)
                 reason = error_reason(exc)
                 if reason in ("quotaExceeded", "dailyLimitExceeded"):
@@ -790,6 +921,9 @@ def apply_plan(yt, store, budget, to_add, listen_date, dry):
                     problems.append(f"{v.id}: {reason} (will retry)")
         if not dry and not existed and per_playlist[title] == 0:
             drop_empty_playlist(yt, store, budget, listen_date, key, lang, pid, title, problems)
+    if net_failed:
+        problems.append(f"{net_failed} video(s) not added because the connection to YouTube kept dropping"
+                        f"{' (it looks down)' if connection_down else ''}; carried over to the next run")
     return added, per_playlist, problems
 
 
@@ -804,7 +938,10 @@ def cleanup_old(yt, store, budget, listen_date, dry):
         if not budget.can_spend(COST_WRITE):
             break
         try:
-            yt.playlists().delete(id=pid).execute()
+            yt.playlists().delete(id=pid).execute(num_retries=NETWORK_RETRIES)   # safe to repeat: 404 = already gone
+        except NETWORK_ERRORS as exc:
+            log.warning("Could not delete playlist %s: network error (%s: %s)", pid, type(exc).__name__, exc)
+            continue
         except HttpError as exc:
             budget.spend(COST_WRITE)
             if exc.resp.status != 404:  # 404 = you already deleted it by hand
@@ -959,7 +1096,7 @@ def main(argv=None):
     store = None
     try:
         creds = get_credentials(interactive=False)
-        yt = build("youtube", "v3", credentials=creds, cache_discovery=False)
+        yt = build_client(creds)
         store = Store(DB_FILE, dry=args.dry_run)
         summary = run(yt, store, args, load_exclusions(EXCLUDE_FILE))
     except Exception as exc:
