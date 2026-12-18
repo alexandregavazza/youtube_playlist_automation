@@ -63,6 +63,52 @@ deferred are dropped instead of being queued later. If a name matches none of yo
 the title differs from what you typed), the run summary says so and suggests similar subscription names, so
 check the `no match:` lines after the first run. Videos already added to playlists by earlier runs are not removed.
 
+## Topic playlists on demand (`topic_digest.py`)
+
+The channels in `excluded_channels.txt` are grouped into topics, and `topic_digest.py` collects the uploads of one
+topic into one playlist when you ask for it. It is not scheduled: you run it by hand. A topic is the first `#` line of
+a comment block, and every channel below it belongs to that topic until the next one:
+
+```
+# Documentaries
+Veritasium
+Fall of Civilizations
+
+# Music
+Cercle
+```
+
+From the script folder in PowerShell (it needs `youtube_digest.py` next to it, because it reuses its login, quota
+bookkeeping and network retries):
+
+```powershell
+venv\Scripts\python topic_digest.py --list                    # topics and how many channels each has
+venv\Scripts\python topic_digest.py Documentaries --dry-run   # what it would add, changing nothing
+venv\Scripts\python topic_digest.py Documentaries             # the real run
+venv\Scripts\python topic_digest.py "Topic With Spaces"       # quotes when the name has spaces
+```
+
+The topic name ignores upper and lower case, accents and spaces, and a typo gets a "Did you mean" suggestion.
+
+- **Window:** the first run of a topic looks back 90 days (`TOPIC_FIRST_RUN_DAYS`). Every later run of that topic
+  starts where its previous successful run ended (minus 30 minutes), however long ago that was. Each topic keeps its own
+  window. `--lookback-days N` overrides it for one run; videos already added are never added again.
+- **Playlist:** one private playlist per topic and month, named `TEMP-YYYY-MM-<Topic>` after the month of the run
+  (Toronto time), for example `TEMP-2026-12-Documentaries`. No split by language or length; each run adds its videos
+  newest first, after what earlier runs that month added. Every run in the same month adds to the same playlist; the
+  first run of a new month starts that month's playlist. Nothing is ever deleted. If there is
+  nothing new, no playlist is created.
+- **What is skipped:** Shorts (3:00 or less), as in the daily digest. There is no upper length limit, because documentaries
+  and music sets often run over an hour; use `--max-minutes 50` to skip long videos. Live streams and upcoming premieres
+  wait for a later run of the topic.
+- **Quota:** it shares the 10,000 daily units with the daily digest (same Google project, same count in `digest.db`), and
+  every video added costs 50. A 90-day first run of a big topic usually does not fit in one day: the summary says how many
+  are `waiting`, and the next run of that topic adds them, whenever you run it (it keeps them for 180 days). Running it
+  late in the day leaves the morning's digest untouched, because the quota resets at 3am Toronto time. If you run it in the
+  morning and then restart the laptop, that second daily run may find no quota left and wait until the next day.
+- `--max-adds N` limits one run. `--explain` logs one line per video. The log goes to `topic_digest.log`.
+- Removing a channel from a topic also drops its videos that were still waiting.
+
 ## How the language is chosen
 
 For each video, the first of these that gives an answer wins:
@@ -241,11 +287,12 @@ details in environment variables. The risk is committing your local files by acc
 1. **Start with a private repository.** The files that describe you (your subscription titles in `digest.db`, your
    `excluded_channels.txt`) are personal even though they are not passwords.
 2. **Use the included `.gitignore`** and put it in place *before* the first `git add`. It excludes `token.json`,
-   `client_secret*.json`, every other `*.json`, `.env`, `digest.db`, `digest.log`, `excluded_channels.txt` and the
+   `client_secret*.json`, every other `*.json`, `.env`, `digest.db`, every `*.log`, `excluded_channels.txt` and the
    `venv` folder. A `.gitignore` only affects files git is not tracking yet. A file that was already committed has to
    be untracked first with `git rm --cached FILENAME`.
 3. **Look before you push.** Run `git status` and `git ls-files` after the first commit. You should see only the
-   scripts, `README.md`, `requirements.txt`, `excluded_channels.example.txt` and `.gitignore`. Prefer `git add` with
+   scripts and their tests (`youtube_digest.py`, `topic_digest.py`, `test_digest.py`, `test_topic_digest.py`,
+   `schedule_windows.ps1`), `README.md`, `requirements.txt`, `excluded_channels.example.txt` and `.gitignore`. Prefer `git add` with
    file names over `git add .`.
 4. **Never put secrets in code, issues, pull requests or screenshots.** Keep `TELEGRAM_BOT_TOKEN` in environment
    variables. If you want GitHub Actions to run the tests later, they need no secrets: the tests use a fake YouTube client.
@@ -264,8 +311,9 @@ permissions apply, so keep the project in a normal folder inside your user profi
 
 ## Tests
 
-`python -m unittest test_digest` runs offline tests against a fake YouTube client (length edges, playlist
+`python -m unittest test_digest test_topic_digest` runs offline tests against a fake YouTube client (length edges, playlist
 names and dates, PT/EN grouping, language order, exclusions, idempotency, repeated runs on the same day,
-quota, cleanup, empty playlists, log file, private token file, dropped connections while reading and while adding, connection recycling, dry-run, database upgrade). They do not call the real API, so keep
+quota, cleanup, empty playlists, log file, private token file, dropped connections while reading and while adding, connection recycling, dry-run, database upgrade; and for the topic script: reading topics, the 90-day and since-last-run windows, one
+playlist per day, separate topics, quota carry-over, dry-run). They do not call the real API, so keep
 trying `--dry-run` with your own account before trusting the schedule. `schedule_windows.ps1` could not be
 run where these were written (no Windows there): check its final output on your laptop.
